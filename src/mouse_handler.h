@@ -78,6 +78,9 @@ struct mouse_state
     uint32_t ffm_window_id;
     uint8_t direction;
     struct window_node *feedback_node;
+    bool eui_suppressed;          // enhanced-UI disabled for the duration of a resize drag
+    AXUIElementRef eui_ref;       // app ref to restore enhanced-UI on at mouse-up
+    float resize_apply_ms;        // EMA of measured AX resize-apply latency (adaptive pacing)
 };
 
 static char *mouse_mod_str[] =

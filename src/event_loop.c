@@ -1145,6 +1145,19 @@ static EVENT_HANDLER(MOUSE_DOWN)
         if (point.y < frame_mid.y) g_mouse_state.direction |= HANDLE_TOP;
         if (point.x > frame_mid.x) g_mouse_state.direction |= HANDLE_RIGHT;
         if (point.y > frame_mid.y) g_mouse_state.direction |= HANDLE_BOTTOM;
+
+        // Hoist the enhanced-UI toggle out of the per-event resize loop: disable it once
+        // here and restore once at mouse-up, so the live drag pays zero enhanced-UI AX
+        // calls per event (the old AX_ENHANCED_UI_WORKAROUND ran a read + toggle each event).
+        g_mouse_state.eui_suppressed = false;
+        g_mouse_state.eui_ref        = NULL;
+        g_mouse_state.resize_apply_ms = 0.0f;
+        AXUIElementRef app_ref = g_mouse_state.window->application->ref;
+        if (ax_enhanced_userinterface(app_ref)) {
+            AXUIElementSetAttributeValue(app_ref, kAXEnhancedUserInterface, kCFBooleanFalse);
+            g_mouse_state.eui_suppressed = true;
+            g_mouse_state.eui_ref        = app_ref;
+        }
     }
 
 out:
@@ -1227,6 +1240,13 @@ static EVENT_HANDLER(MOUSE_UP)
 err:
     g_mouse_state.window = NULL;
 res:
+    // Restore enhanced-UI if we suppressed it for a resize drag (always runs, even if the
+    // window was destroyed mid-drag, since the app ref is stored independently).
+    if (g_mouse_state.eui_suppressed) {
+        AXUIElementSetAttributeValue(g_mouse_state.eui_ref, kAXEnhancedUserInterface, kCFBooleanTrue);
+        g_mouse_state.eui_suppressed = false;
+        g_mouse_state.eui_ref        = NULL;
+    }
     g_mouse_state.current_action = MOUSE_MODE_NONE;
 out:
     CFRelease(context);
@@ -1263,13 +1283,42 @@ static EVENT_HANDLER(MOUSE_DRAGGED)
         }
     } else if (g_mouse_state.current_action == MOUSE_MODE_RESIZE) {
         uint64_t event_time = read_os_timer();
-        float dt = ((float) event_time - g_mouse_state.last_moved_time) * (1000.0f / (float)read_os_freq());
-        if (dt < 67.67f) goto out;
+        float dt = ((float)(event_time - g_mouse_state.last_moved_time)) * (1000.0f / (float)read_os_freq());
+
+        // Adaptive pacing: the old code hard-capped resize to ~15fps (dt < 67.67f). But the
+        // AX apply is synchronous, so the loop is already self-paced by how long the target
+        // app takes to service the resize. Instead of a fixed cap, pace to the *measured*
+        // apply cost (EMA), clamped to [4ms, 33ms]. Fast apps (terminals) run ~60-120fps;
+        // slow apps degrade gracefully to roughly their old rate without backing up the queue.
+        float min_dt = g_mouse_state.resize_apply_ms;
+        if (min_dt < 4.0f)  min_dt = 4.0f;
+        if (min_dt > 33.0f) min_dt = 33.0f;
+        if (dt < min_dt) goto out;
 
         int dx = point.x - g_mouse_state.down_location.x;
         int dy = point.y - g_mouse_state.down_location.y;
 
-        window_manager_resize_window_relative_internal(g_mouse_state.window, g_mouse_state.window->frame, g_mouse_state.direction, dx, dy, false);
+        // Geometry mirrors window_manager_resize_window_relative_internal (animate=false),
+        // but applies bare move+resize with NO per-event enhanced-UI toggle — it was already
+        // suppressed once at mouse-down (see MOUSE_DOWN handler).
+        struct window *w = g_mouse_state.window;
+        CGRect frame = w->frame;
+        int dir = g_mouse_state.direction;
+        int x_mod = (dir & HANDLE_LEFT) ? -1 : (dir & HANDLE_RIGHT)  ? 1 : 0;
+        int y_mod = (dir & HANDLE_TOP)  ? -1 : (dir & HANDLE_BOTTOM) ? 1 : 0;
+        float fw = max(1, frame.size.width  + dx * x_mod);
+        float fh = max(1, frame.size.height + dy * y_mod);
+        float fx = (dir & HANDLE_LEFT) ? frame.origin.x + frame.size.width  - fw : frame.origin.x;
+        float fy = (dir & HANDLE_TOP)  ? frame.origin.y + frame.size.height - fh : frame.origin.y;
+
+        uint64_t t0 = read_os_timer();
+        window_manager_move_window(w, fx, fy);
+        window_manager_resize_window(w, fw, fh);
+        float apply_ms = ((float)(read_os_timer() - t0)) * (1000.0f / (float)read_os_freq());
+        g_mouse_state.resize_apply_ms = (g_mouse_state.resize_apply_ms == 0.0f)
+            ? apply_ms
+            : (0.8f * g_mouse_state.resize_apply_ms + 0.2f * apply_ms);
+        debug("resize: apply_ms=%.2f pace_ms=%.2f\n", apply_ms, min_dt);
 
         g_mouse_state.last_moved_time = event_time;
         g_mouse_state.down_location = point;
